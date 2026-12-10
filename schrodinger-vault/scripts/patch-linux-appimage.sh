@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+  echo "Usage: $0 <input.AppImage> <output.AppImage>" >&2
+  exit 1
+fi
+
+INPUT_APPIMAGE="$(realpath "$1")"
+OUTPUT_APPIMAGE="$(realpath -m "$2")"
+
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/tauri"
+PLUGIN_APPIMAGE="${LINUXDEPLOY_PLUGIN_APPIMAGE:-${CACHE_DIR}/linuxdeploy-plugin-appimage-x86_64.AppImage}"
+
+if [ ! -x "${PLUGIN_APPIMAGE}" ]; then
+  echo "Could not find executable linuxdeploy-plugin-appimage at: ${PLUGIN_APPIMAGE}" >&2
+  exit 1
+fi
+
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+
+(
+  cd "${WORK_DIR}"
+  APPIMAGE_EXTRACT_AND_RUN=1 "${INPUT_APPIMAGE}" --appimage-extract >/dev/null
+)
+
+APPDIR="${WORK_DIR}/squashfs-root"
+mkdir -p "${APPDIR}/usr/lib/fallback" "${APPDIR}/apprun-hooks"
+
+# Move bundled libwayland-* into a fallback directory so they do not shadow
+# host Wayland libraries and crash host EGL/GPU drivers (such as NVIDIA
+# libnvidia-egl-wayland2 or newer Mesa on Arch/Fedora/Ubuntu 24.04+).
+shopt -s nullglob
+WAYLAND_LIBS=("${APPDIR}"/usr/lib/libwayland-*.so*)
+if [ "${#WAYLAND_LIBS[@]}" -gt 0 ]; then
+  mv "${WAYLAND_LIBS[@]}" "${APPDIR}/usr/lib/fallback/"
+fi
+
+cat <<'EOF' > "${APPDIR}/apprun-hooks/wayland-compat.sh"
+#! /usr/bin/env bash
+
+# Prefer host libwayland-* for ABI compatibility with host GPU/EGL drivers;
+# fall back to bundled copies only on minimal X11-only hosts without Wayland.
+if ! ldconfig -p 2>/dev/null | grep -q 'libwayland-client\.so\.0'; then
+  export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${APPDIR}/usr/lib/fallback"
+fi
+
+# linuxdeploy-plugin-gtk forces GDK_BACKEND=x11. On pure-Wayland sessions
+# without XWayland (DISPLAY unset), switch to native Wayland instead of failing.
+if [ -z "${DISPLAY:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  export GDK_BACKEND=wayland
+fi
+EOF
+chmod +x "${APPDIR}/apprun-hooks/wayland-compat.sh"
+
+# Source our hook right before AppRun executes AppRun.wrapped.
+if ! grep -q 'wayland-compat.sh' "${APPDIR}/AppRun"; then
+  python3 - "${APPDIR}/AppRun" <<'PY'
+from pathlib import Path
+import sys
+
+apprun = Path(sys.argv[1])
+content = apprun.read_text()
+hook_line = 'source "$this_dir"/apprun-hooks/"wayland-compat.sh"\n\n'
+needle = 'exec "$this_dir"/AppRun.wrapped'
+if needle not in content:
+    raise SystemExit(f"Unexpected AppRun layout: missing {needle!r}")
+apprun.write_text(content.replace(needle, hook_line + needle, 1))
+PY
+fi
+
+mkdir -p "$(dirname "${OUTPUT_APPIMAGE}")"
+APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 OUTPUT="${OUTPUT_APPIMAGE}" \
+  "${PLUGIN_APPIMAGE}" --appdir "${APPDIR}"
+chmod +x "${OUTPUT_APPIMAGE}"

@@ -41,7 +41,12 @@ Then from `schrodinger-vault`:
 ```sh
 npm ci
 APPIMAGE_EXTRACT_AND_RUN=1 npm run tauri -- build --bundles appimage
+bash scripts/patch-linux-appimage.sh \
+  src-tauri/target/release/bundle/appimage/*.AppImage \
+  ./SchrodingerVault-x86_64.AppImage
 ```
+
+`scripts/patch-linux-appimage.sh` moves bundled `libwayland-*` into a fallback library path (so host GPU/EGL drivers such as NVIDIA `egl-wayland2` and newer Mesa on Arch/Fedora/Ubuntu 24.04+ stay ABI-compatible, while minimal X11-only hosts still fall back cleanly) and enables native Wayland when `DISPLAY` is unset.
 
 The repository also includes `.github/workflows/build-appimage.yml`, which runs the Rust unit and IPC integration tests on `ubuntu-22.04`, builds and smoke-tests an `x86_64` `.AppImage` (with SHA-256 checksum) as a workflow artifact on every push, and updates a rolling `linux-appimage-latest` pre-release on pushes to `main`.
 
