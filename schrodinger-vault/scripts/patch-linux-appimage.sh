@@ -97,6 +97,10 @@ apprun.write_text(content.replace(needle, hook_line + needle, 1))
 PY
 fi
 
+# Ensure world-readable/traversable permissions inside AppDir (required by appimagetool
+# after --appimage-extract creates 0700 directories).
+chmod -R a+rX "${APPDIR}"
+
 mkdir -p "$(dirname "${OUTPUT_APPIMAGE}")"
 if [ "${REPACK_KIND}" = "appimagetool" ]; then
   APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "${REPACK_TOOL}" "${APPDIR}" "${OUTPUT_APPIMAGE}"
