@@ -1510,7 +1510,9 @@ mod tests {
 
     #[test]
     fn unix_socket_listener_enforces_owner_only_permissions() {
-        let dir = std::env::temp_dir().join(format!(
+        // Use /tmp rather than temp_dir(): macOS's per-user $TMPDIR is too
+        // long for a Unix socket path (SUN_LEN is 104 bytes there).
+        let dir = PathBuf::from("/tmp").join(format!(
             "sv-ipc-perm-{}-{}",
             std::process::id(),
             rand::random::<u64>()

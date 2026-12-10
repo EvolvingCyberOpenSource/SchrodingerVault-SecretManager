@@ -372,6 +372,10 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      # liboqs' CMake object paths are very deep; a short target dir keeps
+      # them under the 260-character Windows MAX_PATH limit (MSVC C1083).
+      CARGO_TARGET_DIR: C:\t
 
     steps:
       - name: Checkout repository
@@ -390,7 +394,9 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "schrodinger-vault/src-tauri -> target"
+          workspaces: "schrodinger-vault/src-tauri"
+          cache-targets: "false"
+          cache-directories: C:\t
 
       # liboqs (oqs-sys) is built with CMake. The cmake crate cannot always
       # map the runner's newest Visual Studio to a CMake generator, so load
@@ -429,7 +435,8 @@ jobs:
           set -euo pipefail
           APP_VERSION="$(jq -r '.version' schrodinger-vault/src-tauri/tauri.conf.json)"
           SHORT_SHA="${GITHUB_SHA::7}"
-          BUNDLE_DIR="schrodinger-vault/src-tauri/target/release/bundle"
+          TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR}")"
+          BUNDLE_DIR="${TARGET_DIR}/release/bundle"
 
           shopt -s nullglob
           SETUPS=("${BUNDLE_DIR}"/nsis/*-setup.exe)
@@ -441,7 +448,7 @@ jobs:
 
           # Launch smoke test: the release executable starts, opens its
           # WebView2 window, and initializes the vault database.
-          EXE="schrodinger-vault/src-tauri/target/release/schrodinger-vault.exe"
+          EXE="${TARGET_DIR}/release/schrodinger-vault.exe"
           DB="$(cygpath -u "${APPDATA}")/com.evolvingcyber.svdev/vault.sqlite"
           "${EXE}" >app.log 2>&1 &
           APP_PID=$!
