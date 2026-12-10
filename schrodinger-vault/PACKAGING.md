@@ -48,11 +48,26 @@ bash scripts/patch-linux-appimage.sh \
 
 `scripts/patch-linux-appimage.sh` moves bundled `libwayland-*` into a fallback library path (so host GPU/EGL drivers such as NVIDIA `egl-wayland2` and newer Mesa on Arch/Fedora/Ubuntu 24.04+ stay ABI-compatible, while minimal X11-only hosts still fall back cleanly) and enables native Wayland when `DISPLAY` is unset.
 
-The repository also includes `.github/workflows/build-appimage.yml`, which runs the Rust unit and IPC integration tests on `ubuntu-22.04`, builds and smoke-tests an `x86_64` `.AppImage` (with SHA-256 checksum) as a workflow artifact on every push, and updates a rolling `linux-appimage-latest` pre-release on pushes to `main`.
+## Automated builds and releases (CI)
+
+`.github/workflows/build-release.yml` builds, tests, and packages all three desktop platforms on every push and pull request:
+
+| Job | Runner | Tests | Output |
+| --- | --- | --- | --- |
+| Linux | `ubuntu-22.04` | Rust unit + IPC integration tests, AppImage layout/`ldd` checks | `SchrodingerVault-<version>-<sha>-linux-x86_64.AppImage` |
+| macOS | `macos-latest` | Rust unit + IPC integration tests, universal-binary and code-signature checks, launch + live IPC smoke test | `SchrodingerVault-<version>-<sha>-macos-universal.dmg` |
+| Windows | `windows-latest` | Rust unit tests, launch smoke test | `SchrodingerVault-<version>-<sha>-windows-x64-setup.exe` and `.msi` |
+
+Every package is uploaded as a workflow artifact with a SHA-256 checksum. On every push to `main` (or a manual run with **publish_release** checked), a publish job:
+
+1. Creates a new GitHub **pre-release** with an auto-incremented tag `v<version>-build.N` (the highest existing build number for the current `tauri.conf.json` version plus one; a version bump restarts at `build.1`; re-running a workflow reuses that commit's tag). Pre-releases never replace the repository's "Latest" release.
+2. Refreshes a rolling `dev-latest` pre-release whose download links never change, for example `https://github.com/<owner>/<repo>/releases/download/dev-latest/SchrodingerVault-linux-x86_64.AppImage` (also `-macos-universal.dmg`, `-windows-x64-setup.exe`, `-windows-x64.msi`).
+
+macOS signing is optional and driven by repository secrets: with `APPLE_CERTIFICATE` (base64 `.p12`), `APPLE_CERTIFICATE_PASSWORD`, and optionally `APPLE_SIGNING_IDENTITY`, the app is signed with Developer ID; adding `APPLE_ID`, `APPLE_PASSWORD` (app-specific password), and `APPLE_TEAM_ID` also notarizes and staples both the app and the DMG. Without these secrets the macOS build is only ad-hoc signed, and the release notes say it is not for distribution. Windows installers are not code-signed yet.
 
 On Linux, the vault data directory and IPC socket follow XDG paths (`$XDG_DATA_HOME/com.evolvingcyber.svdev`, falling back to `$XDG_RUNTIME_DIR` for the IPC socket if the data path exceeds Unix `SUN_LEN`). If your distribution does not ship `libfuse2`, launch the AppImage with `--appimage-extract-and-run`.
 
-Windows bundle scripts are present, but the secret-manager IPC workflow has not been implemented and validated on Windows yet. A successful package build alone is not proof of full platform validation.
+Windows installers are built and launch-tested in CI, but the secret-manager IPC workflow has not been implemented on Windows yet (the IPC module is Unix-only). A successful package build alone is not proof of full platform validation.
 
 ## Before a public binary release
 
