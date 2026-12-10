@@ -3,7 +3,6 @@
 
 // import rust files and folders
 mod commands;
-#[cfg(unix)]
 mod ipc;
 mod state;
 mod vault_core;
@@ -130,9 +129,25 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
         ])
 }
 
+#[cfg(target_os = "linux")]
+fn configure_linux_runtime() {
+    // Avoid WebKitGTK DMA-BUF / GBM crashes and blank windows across Linux
+    // distributions (especially inside AppImages and on NVIDIA drivers),
+    // while still allowing users to override the variable explicitly.
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+        && (std::env::var_os("APPIMAGE").is_some()
+            || std::path::Path::new("/proc/driver/nvidia/version").exists())
+    {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+}
+
 /// Launches the Tauri application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    configure_linux_runtime();
+
     // installing panic hook
     install_panic_hook();
 
@@ -157,6 +172,8 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 commands::lock_vault();
+                #[cfg(unix)]
+                crate::ipc::cleanup_socket();
                 println!("App exited.");
             }
             tauri::RunEvent::WindowEvent { event, .. } => {

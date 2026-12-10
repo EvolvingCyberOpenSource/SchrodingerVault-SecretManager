@@ -1,0 +1,665 @@
+name: Build & Release Desktop Apps
+
+# Every push builds and tests Linux, macOS, and Windows packages and uploads
+# them as workflow artifacts. Every push to `main` (or a manual run with
+# `publish_release` enabled) also publishes a new GitHub pre-release with an
+# auto-incremented tag (v<version>-build.N) containing all three platforms'
+# packages and checksums.
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub pre-release from this run"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  linux-appimage:
+    name: Linux AppImage (x86_64)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux & Tauri build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            cmake \
+            clang \
+            libclang-dev \
+            pkg-config
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: schrodinger-vault/package-lock.json
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "schrodinger-vault/src-tauri -> target"
+
+      - name: Run Rust unit tests on Linux
+        working-directory: schrodinger-vault
+        run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets -- --test-threads=1
+
+      - name: Run isolated IPC integration test on Linux
+        working-directory: schrodinger-vault
+        run: cargo test --manifest-path src-tauri/Cargo.toml isolated_client_retrieval_and_revocation -- --ignored --test-threads=1
+
+      - name: Install frontend dependencies
+        working-directory: schrodinger-vault
+        run: npm ci
+
+      - name: Build AppImage bundle
+        working-directory: schrodinger-vault
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri -- build --bundles appimage
+
+      - name: Patch, smoke-test, and stage versioned AppImage
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(jq -r '.version' schrodinger-vault/src-tauri/tauri.conf.json)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          shopt -s nullglob
+          APPIMAGES=(schrodinger-vault/src-tauri/target/release/bundle/appimage/*.AppImage)
+          if [ "${#APPIMAGES[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .AppImage bundle, found ${#APPIMAGES[@]}" >&2
+            exit 1
+          fi
+
+          mkdir -p dist
+          TARGET_NAME="SchrodingerVault-${APP_VERSION}-${SHORT_SHA}-linux-x86_64.AppImage"
+          bash schrodinger-vault/scripts/patch-linux-appimage.sh \
+            "${APPIMAGES[0]}" \
+            "dist/${TARGET_NAME}"
+
+          # Verify ELF executable, Wayland/EGL compatibility patch, and shared libraries
+          file "dist/${TARGET_NAME}" | grep -q "ELF 64-bit"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+          (
+            cd "${VERIFY_DIR}"
+            APPIMAGE_EXTRACT_AND_RUN=1 "${GITHUB_WORKSPACE}/dist/${TARGET_NAME}" --appimage-extract >/dev/null
+            test -x squashfs-root/AppRun
+            test -x squashfs-root/usr/bin/schrodinger-vault
+            compgen -G "squashfs-root/*.desktop" >/dev/null
+            test ! -e squashfs-root/usr/lib/libwayland-client.so.0
+            test -e squashfs-root/usr/lib/fallback/libwayland-client.so.0
+            test -x squashfs-root/apprun-hooks/wayland-compat.sh
+            grep -q 'wayland-compat.sh' squashfs-root/AppRun
+            LIB_DIRS="squashfs-root/usr/lib:squashfs-root/usr/lib/x86_64-linux-gnu:squashfs-root/usr/lib/fallback"
+            if LD_LIBRARY_PATH="${LIB_DIRS}:${LD_LIBRARY_PATH:-}" ldd squashfs-root/usr/bin/schrodinger-vault | grep -q "not found"; then
+              echo "Missing shared libraries detected inside AppImage:" >&2
+              LD_LIBRARY_PATH="${LIB_DIRS}:${LD_LIBRARY_PATH:-}" ldd squashfs-root/usr/bin/schrodinger-vault | grep "not found" >&2
+              exit 1
+            fi
+          )
+
+          (
+            cd dist
+            sha256sum "${TARGET_NAME}" > "${TARGET_NAME}.sha256"
+            cat "${TARGET_NAME}.sha256"
+          )
+
+      - name: Upload Linux workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: schrodinger-vault-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  macos-universal:
+    name: macOS DMG (universal)
+    runs-on: macos-latest
+    env:
+      HAS_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    outputs:
+      signing: ${{ steps.build.outputs.signing }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: schrodinger-vault/package-lock.json
+
+      - name: Setup Rust stable toolchain (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "schrodinger-vault/src-tauri -> target"
+
+      - name: Run Rust unit tests on macOS
+        working-directory: schrodinger-vault
+        run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets -- --test-threads=1
+
+      - name: Run isolated IPC integration test on macOS
+        working-directory: schrodinger-vault
+        run: cargo test --manifest-path src-tauri/Cargo.toml isolated_client_retrieval_and_revocation -- --ignored --test-threads=1
+
+      - name: Install frontend dependencies
+        working-directory: schrodinger-vault
+        run: npm ci
+
+      # Optional: only runs when the repository has Developer ID secrets.
+      # Without them the app is ad-hoc signed and is NOT notarized.
+      - name: Import Developer ID signing certificate
+        if: env.HAS_APPLE_CERTIFICATE == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="${RUNNER_TEMP}/build-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+          trap 'rm -f "${CERT_PATH}"' EXIT
+
+          printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
+          security import "${CERT_PATH}" -k "${KEYCHAIN}" -P "${APPLE_CERTIFICATE_PASSWORD}" \
+            -T /usr/bin/codesign -T /usr/bin/security -T /usr/bin/productsign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "${KEYCHAIN}" $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+          if [ -z "${IDENTITY}" ]; then
+            IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN}" \
+              | sed -nE 's/.*"(Developer ID Application:[^"]+)".*/\1/p' | head -n1)"
+          fi
+          if [ -z "${IDENTITY}" ]; then
+            echo "No Developer ID Application identity found in APPLE_CERTIFICATE" >&2
+            exit 1
+          fi
+          echo "APPLE_SIGNING_IDENTITY=${IDENTITY}" >> "${GITHUB_ENV}"
+
+      - name: Build universal macOS app and DMG
+        id: build
+        working-directory: schrodinger-vault
+        env:
+          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SECRET_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          BUILD_ARGS=(--target universal-apple-darwin --bundles app,dmg)
+
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            if [ -n "${SECRET_APPLE_ID}" ] && [ -n "${SECRET_APPLE_PASSWORD}" ] && [ -n "${SECRET_APPLE_TEAM_ID}" ]; then
+              export APPLE_ID="${SECRET_APPLE_ID}"
+              export APPLE_PASSWORD="${SECRET_APPLE_PASSWORD}"
+              export APPLE_TEAM_ID="${SECRET_APPLE_TEAM_ID}"
+              echo "signing=notarized" >> "${GITHUB_OUTPUT}"
+            else
+              echo "signing=developer-id" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            # Ad-hoc signature: a valid sealed bundle for CI and testers, but not
+            # Gatekeeper-approved for distribution.
+            BUILD_ARGS+=(--config '{"bundle":{"macOS":{"signingIdentity":"-"}}}')
+            echo "signing=ad-hoc" >> "${GITHUB_OUTPUT}"
+          fi
+
+          npm run tauri -- build "${BUILD_ARGS[@]}"
+
+      - name: Verify, smoke-test, and stage versioned DMG
+        env:
+          SIGNING: ${{ steps.build.outputs.signing }}
+          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SECRET_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(jq -r '.version' schrodinger-vault/src-tauri/tauri.conf.json)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUNDLE_DIR="schrodinger-vault/src-tauri/target/universal-apple-darwin/release/bundle"
+
+          shopt -s nullglob
+          APPS=("${BUNDLE_DIR}"/macos/*.app)
+          DMGS=("${BUNDLE_DIR}"/dmg/*.dmg)
+          if [ "${#APPS[@]}" -ne 1 ] || [ "${#DMGS[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .app and 1 .dmg, found ${#APPS[@]} and ${#DMGS[@]}" >&2
+            exit 1
+          fi
+          APP="${APPS[0]}"
+          EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${APP}/Contents/Info.plist")"
+          BIN="${APP}/Contents/MacOS/${EXECUTABLE}"
+
+          # Universal binary must contain both Apple Silicon and Intel slices
+          ARCHS="$(lipo -archs "${BIN}")"
+          echo "Architectures: ${ARCHS}"
+          [[ " ${ARCHS} " == *" arm64 "* ]] && [[ " ${ARCHS} " == *" x86_64 "* ]]
+
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+          codesign -dv "${APP}" 2>&1 | grep -E "Identifier|Authority|Signature|TeamIdentifier" || true
+          if [ "${SIGNING}" = "notarized" ]; then
+            xcrun stapler validate "${APP}"
+            spctl --assess --type execute --verbose=4 "${APP}"
+          fi
+          hdiutil verify "${DMGS[0]}"
+
+          # Launch smoke test: app starts, creates owner-only vault files,
+          # serves local IPC, rejects registration while locked, and removes
+          # its socket on shutdown. A short HOME keeps the socket under SUN_LEN.
+          SMOKE_HOME="$(mktemp -d /tmp/svh.XXXXXX)"
+          DATA_DIR="${SMOKE_HOME}/Library/Application Support/com.evolvingcyber.svdev"
+          SOCK="${DATA_DIR}/ipc/schrodinger-vault.sock"
+          HOME="${SMOKE_HOME}" "${BIN}" >"${SMOKE_HOME}/app.log" 2>&1 &
+          APP_PID=$!
+          for _ in $(seq 1 60); do
+            if ! kill -0 "${APP_PID}" 2>/dev/null; then
+              echo "App exited early:" >&2
+              cat "${SMOKE_HOME}/app.log" >&2
+              exit 1
+            fi
+            [ -S "${SOCK}" ] && break
+            sleep 0.5
+          done
+          [ -S "${SOCK}" ] || { echo "IPC socket was not created" >&2; cat "${SMOKE_HOME}/app.log" >&2; exit 1; }
+          stat -f "%Lp %N" "${DATA_DIR}" "${DATA_DIR}/vault.sqlite" "${DATA_DIR}/ipc" "${SOCK}"
+
+          python3 - "${SOCK}" <<'PY'
+          import socket, sys
+          s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          s.settimeout(10)
+          s.connect(sys.argv[1])
+          f = s.makefile("rwb", buffering=0)
+          f.write(b'{"type":"ping"}\n')
+          ping = f.readline().decode().strip()
+          print("IPC ping:", ping)
+          assert '"status":"ok"' in ping, ping
+          f.write(b'{"type":"register","application_name":"CI","public_key":"AAAA","namespace":"default"}\n')
+          reg = f.readline().decode().strip()
+          print("IPC register while locked:", reg)
+          assert '"status":"error"' in reg, reg
+          s.close()
+          PY
+
+          kill -INT "${APP_PID}"
+          for _ in $(seq 1 20); do kill -0 "${APP_PID}" 2>/dev/null || break; sleep 0.5; done
+          kill -0 "${APP_PID}" 2>/dev/null && kill -KILL "${APP_PID}"
+          if [ -e "${SOCK}" ]; then
+            echo "IPC socket was not cleaned up on SIGINT" >&2
+            exit 1
+          fi
+          rm -rf "${SMOKE_HOME}"
+
+          mkdir -p dist
+          TARGET_NAME="SchrodingerVault-${APP_VERSION}-${SHORT_SHA}-macos-universal.dmg"
+          cp "${DMGS[0]}" "dist/${TARGET_NAME}"
+
+          # When notarization credentials exist, sign, notarize, and staple the
+          # disk image itself as well (Tauri notarizes and staples the .app).
+          if [ "${SIGNING}" = "notarized" ]; then
+            codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "dist/${TARGET_NAME}"
+            xcrun notarytool submit "dist/${TARGET_NAME}" \
+              --apple-id "${SECRET_APPLE_ID}" \
+              --password "${SECRET_APPLE_PASSWORD}" \
+              --team-id "${SECRET_APPLE_TEAM_ID}" \
+              --wait
+            xcrun stapler staple "dist/${TARGET_NAME}"
+            xcrun stapler validate "dist/${TARGET_NAME}"
+          fi
+
+          (
+            cd dist
+            shasum -a 256 "${TARGET_NAME}" > "${TARGET_NAME}.sha256"
+            cat "${TARGET_NAME}.sha256"
+          )
+
+      - name: Upload macOS workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: schrodinger-vault-macos-universal
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Remove temporary signing keychain
+        if: always() && env.HAS_APPLE_CERTIFICATE == 'true'
+        run: security delete-keychain "${RUNNER_TEMP}/build-signing.keychain-db" || true
+
+  windows-x64:
+    name: Windows installers (x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      # liboqs' CMake object paths are very deep; a short target dir keeps
+      # them under the 260-character Windows MAX_PATH limit (MSVC C1083).
+      CARGO_TARGET_DIR: C:\t
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: schrodinger-vault/package-lock.json
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "schrodinger-vault/src-tauri"
+          cache-targets: "false"
+          cache-directories: C:\t
+
+      # liboqs (oqs-sys) is built with CMake. The cmake crate cannot always
+      # map the runner's newest Visual Studio to a CMake generator, so load
+      # the MSVC developer environment and build with Ninja instead.
+      - name: Load MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure native build tools
+        run: |
+          command -v ninja >/dev/null || choco install ninja -y --no-progress
+          ninja --version
+          cl 2>&1 | head -n1
+          echo "CMAKE_GENERATOR=Ninja" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "${GITHUB_ENV}"
+
+      # PowerShell keeps MSVC's link.exe ahead of Git Bash's coreutils `link`.
+      - name: Run Rust unit tests on Windows
+        working-directory: schrodinger-vault
+        shell: pwsh
+        run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets -- --test-threads=1
+
+      - name: Install frontend dependencies
+        working-directory: schrodinger-vault
+        shell: pwsh
+        run: npm ci
+
+      - name: Build NSIS and MSI installers
+        working-directory: schrodinger-vault
+        shell: pwsh
+        run: npm run tauri -- build --bundles nsis,msi
+
+      - name: Smoke-test and stage versioned installers
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(jq -r '.version' schrodinger-vault/src-tauri/tauri.conf.json)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR}")"
+          BUNDLE_DIR="${TARGET_DIR}/release/bundle"
+
+          shopt -s nullglob
+          SETUPS=("${BUNDLE_DIR}"/nsis/*-setup.exe)
+          MSIS=("${BUNDLE_DIR}"/msi/*.msi)
+          if [ "${#SETUPS[@]}" -ne 1 ] || [ "${#MSIS[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 NSIS setup and 1 MSI, found ${#SETUPS[@]} and ${#MSIS[@]}" >&2
+            exit 1
+          fi
+
+          # Launch smoke test: the release executable starts, opens its
+          # WebView2 window, and initializes the vault database.
+          EXE="${TARGET_DIR}/release/schrodinger-vault.exe"
+          DB="$(cygpath -u "${APPDATA}")/com.evolvingcyber.svdev/vault.sqlite"
+          "${EXE}" >app.log 2>&1 &
+          APP_PID=$!
+          for _ in $(seq 1 60); do
+            if ! kill -0 "${APP_PID}" 2>/dev/null; then
+              echo "App exited early:" >&2
+              cat app.log >&2
+              exit 1
+            fi
+            [ -f "${DB}" ] && break
+            sleep 0.5
+          done
+          [ -f "${DB}" ] || { echo "Vault database was not created at ${DB}" >&2; cat app.log >&2; exit 1; }
+          sleep 3
+          kill -0 "${APP_PID}" 2>/dev/null || { echo "App crashed after startup" >&2; cat app.log >&2; exit 1; }
+          echo "App started and initialized ${DB}"
+          taskkill //F //IM schrodinger-vault.exe >/dev/null || true
+
+          mkdir -p dist
+          SETUP_NAME="SchrodingerVault-${APP_VERSION}-${SHORT_SHA}-windows-x64-setup.exe"
+          MSI_NAME="SchrodingerVault-${APP_VERSION}-${SHORT_SHA}-windows-x64.msi"
+          cp "${SETUPS[0]}" "dist/${SETUP_NAME}"
+          cp "${MSIS[0]}" "dist/${MSI_NAME}"
+          (
+            cd dist
+            sha256sum "${SETUP_NAME}" > "${SETUP_NAME}.sha256"
+            sha256sum "${MSI_NAME}" > "${MSI_NAME}.sha256"
+            cat ./*.sha256
+          )
+
+      - name: Upload Windows workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: schrodinger-vault-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish pre-release (Linux + macOS + Windows)
+    needs: [linux-appimage, macos-universal, windows-x64]
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Serialize publishing so two pushes can never claim the same build number.
+    concurrency:
+      group: publish-desktop-release
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: schrodinger-vault-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create versioned pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MACOS_SIGNING: ${{ needs.macos-universal.outputs.signing }}
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(jq -r '.version' schrodinger-vault/src-tauri/tauri.conf.json)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG_PREFIX="v${APP_VERSION}-build."
+
+          # Auto-increment: reuse the tag if this commit was already released
+          # (workflow re-run); otherwise take the highest existing
+          # v<version>-build.N tag and add 1. A version bump in
+          # tauri.conf.json restarts the counter at build.1.
+          REMOTE_TAGS="$(git ls-remote --tags origin)"
+          EXISTING_TAG="$(printf '%s\n' "${REMOTE_TAGS}" | awk -v sha="${GITHUB_SHA}" -v prefix="refs/tags/${TAG_PREFIX}" '
+            { ref = $2; sub(/\^\{\}$/, "", ref) }
+            index(ref, prefix) == 1 && $1 == sha { sub("^refs/tags/", "", ref); print ref }
+          ' | sort -V | tail -n1)"
+          if [ -n "${EXISTING_TAG}" ]; then
+            RELEASE_TAG="${EXISTING_TAG}"
+          else
+            LAST_BUILD="$(printf '%s\n' "${REMOTE_TAGS}" | awk -v prefix="refs/tags/${TAG_PREFIX}" '
+              { ref = $2; sub(/\^\{\}$/, "", ref) }
+              index(ref, prefix) == 1 { n = substr(ref, length(prefix) + 1); if (n ~ /^[0-9]+$/) print n }
+            ' | sort -n | tail -n1)"
+            RELEASE_TAG="${TAG_PREFIX}$(( ${LAST_BUILD:-0} + 1 ))"
+          fi
+          BUILD_NUMBER="${RELEASE_TAG#"${TAG_PREFIX}"}"
+          RELEASE_TITLE="Schrodinger Vault ${APP_VERSION} build ${BUILD_NUMBER} (${SHORT_SHA})"
+          echo "Release tag: ${RELEASE_TAG}"
+
+          ls -l release-assets
+          CHECKSUMS="$(cat release-assets/*.sha256)"
+
+          case "${MACOS_SIGNING}" in
+            notarized)
+              MACOS_NOTE="Signed with a Developer ID certificate and notarized by Apple (app and disk image stapled)." ;;
+            developer-id)
+              MACOS_NOTE="Signed with a Developer ID certificate but **not notarized**; Gatekeeper will block it on other Macs." ;;
+            *)
+              MACOS_NOTE="**Unsigned (ad-hoc signature only) and not notarized.** Gatekeeper will block it on other Macs. Use it only for CI verification; install the [notarized Mac preview](https://github.com/${GITHUB_REPOSITORY}/releases/tag/v0.1.0-preview.1) instead. Maintainers can enable signing and notarization by adding the \`APPLE_CERTIFICATE\`, \`APPLE_CERTIFICATE_PASSWORD\`, \`APPLE_SIGNING_IDENTITY\`, \`APPLE_ID\`, \`APPLE_PASSWORD\`, and \`APPLE_TEAM_ID\` repository secrets." ;;
+          esac
+
+          cat <<EOF > release-notes.md
+          > **Automated preview build — research prototype.** Built and tested from \`main\` by GitHub Actions. It has not completed an independent security audit. Use test secrets first.
+
+          - **Commit:** \`${GITHUB_SHA}\`
+          - **Workflow run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ## Downloads
+
+          | Platform | File |
+          | --- | --- |
+          | Linux (x86_64, any distribution) | \`SchrodingerVault-${APP_VERSION}-${SHORT_SHA}-linux-x86_64.AppImage\` |
+          | macOS (Apple Silicon + Intel) | \`SchrodingerVault-${APP_VERSION}-${SHORT_SHA}-macos-universal.dmg\` |
+          | Windows 10/11 (x64) installer | \`SchrodingerVault-${APP_VERSION}-${SHORT_SHA}-windows-x64-setup.exe\` |
+          | Windows 10/11 (x64) MSI | \`SchrodingerVault-${APP_VERSION}-${SHORT_SHA}-windows-x64.msi\` |
+
+          ### Linux
+          Built on Ubuntu 22.04 for broad distribution compatibility (X11 and Wayland).
+          \`\`\`sh
+          chmod +x SchrodingerVault-*-linux-x86_64.AppImage
+          ./SchrodingerVault-*-linux-x86_64.AppImage
+          \`\`\`
+          If FUSE 2 is not installed, run it with \`--appimage-extract-and-run\`.
+
+          ### macOS
+          ${MACOS_NOTE}
+
+          ### Windows
+          The installers are **not code-signed**, so Windows SmartScreen may show an "unknown publisher" warning. Local IPC client access is not available on Windows yet; the vault UI (create, unlock, store, copy, lock) works.
+
+          ## SHA-256 checksums
+          \`\`\`
+          ${CHECKSUMS}
+          \`\`\`
+          EOF
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # Re-run of the same workflow run: refresh notes and assets.
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --title "${RELEASE_TITLE}" --notes-file release-notes.md --prerelease
+            gh release upload "${RELEASE_TAG}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+          fi
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "${GITHUB_ENV}"
+
+      - name: Update rolling dev-latest pre-release (stable download links)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEV_TAG: dev-latest
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(jq -r '.version' schrodinger-vault/src-tauri/tauri.conf.json)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          # Same packages under fixed names, so these URLs never change:
+          #   .../releases/download/dev-latest/SchrodingerVault-<platform>.<ext>
+          mkdir -p stable-assets
+          for f in release-assets/*; do
+            case "${f}" in *.sha256) continue ;; esac
+            name="$(basename "${f}")"
+            cp "${f}" "stable-assets/${name/-${APP_VERSION}-${SHORT_SHA}/}"
+          done
+          (
+            cd stable-assets
+            for f in *; do sha256sum "${f}" > "${f}.sha256"; done
+          )
+          ls -l stable-assets
+
+          BASE="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${DEV_TAG}"
+          cat <<EOF > dev-latest-notes.md
+          Always points at the newest build from \`main\` — currently [\`${RELEASE_TAG}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}) (commit \`${SHORT_SHA}\`). These links never change:
+
+          - Linux: ${BASE}/SchrodingerVault-linux-x86_64.AppImage
+          - macOS: ${BASE}/SchrodingerVault-macos-universal.dmg
+          - Windows installer: ${BASE}/SchrodingerVault-windows-x64-setup.exe
+          - Windows MSI: ${BASE}/SchrodingerVault-windows-x64.msi
+
+          See [\`${RELEASE_TAG}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}) for signing status, install notes, and limitations. Research prototype: use test secrets first.
+          EOF
+
+          if gh release view "${DEV_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release delete "${DEV_TAG}" --repo "${GITHUB_REPOSITORY}" --cleanup-tag --yes
+          fi
+          gh release create "${DEV_TAG}" stable-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "Latest dev build (main @ ${SHORT_SHA})" \
+            --notes-file dev-latest-notes.md \
+            --prerelease \
+            --latest=false
+
+          {
+            echo "## Published ${RELEASE_TAG}"
+            echo
+            echo "- Versioned release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+            echo "- Stable links (always newest \`main\`):"
+            echo "  - Linux: ${BASE}/SchrodingerVault-linux-x86_64.AppImage"
+            echo "  - macOS: ${BASE}/SchrodingerVault-macos-universal.dmg"
+            echo "  - Windows: ${BASE}/SchrodingerVault-windows-x64-setup.exe"
+            echo "  - Windows MSI: ${BASE}/SchrodingerVault-windows-x64.msi"
+          } >> "${GITHUB_STEP_SUMMARY}"

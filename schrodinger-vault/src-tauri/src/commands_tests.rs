@@ -325,14 +325,15 @@ fn clipboard_auto_clear_mock() {
     *clip.lock().unwrap() = "secret123".into();
 
     let clip_ref = clip.clone();
-    thread::spawn(move || {
+    let clearer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
         *clip_ref.lock().unwrap() = String::new();
     });
 
     assert_eq!(&*clip.lock().unwrap(), "secret123");
 
-    thread::sleep(Duration::from_millis(60));
+    // Wait for the clear instead of racing a fixed sleep (flaky on slow CI runners).
+    clearer.join().unwrap();
     assert_eq!(&*clip.lock().unwrap(), "");
 }
 

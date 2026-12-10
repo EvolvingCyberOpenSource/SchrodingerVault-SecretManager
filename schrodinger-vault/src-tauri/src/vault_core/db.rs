@@ -69,10 +69,20 @@ pub fn open_and_init(app: &tauri::AppHandle) -> Result<Connection> {
     // saftey check to ensure the directory where the db will be exists
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
     // creates the database file (if it doesn't exist)
-    let conn = Connection::open(path)?;
+    let conn = Connection::open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     conn.pragma_update(None, "secure_delete", "ON")?;
 
     // Good defaults for desktop apps (requires rusqlite >= 0.29)
