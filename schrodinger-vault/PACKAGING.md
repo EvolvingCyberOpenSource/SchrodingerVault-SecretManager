@@ -24,7 +24,30 @@ Tauri places bundles under `src-tauri/target/release/bundle/`. Building a packag
 
 The optional `build:mac:universal` script targets both Apple Silicon and Intel. It requires the corresponding Rust targets and compatible native dependencies, and must be verified on both architectures before claiming support.
 
-Windows and Linux bundle scripts are present, but the secret-manager IPC workflow has not been implemented and validated equivalently on those platforms. A successful package build alone is not proof of working application access.
+## Build on Linux (AppImage)
+
+On Ubuntu/Debian-based systems, install Tauri v2 and `liboqs` build dependencies:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+  libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+  cmake clang libclang-dev pkg-config
+```
+
+Then from `schrodinger-vault`:
+
+```sh
+npm ci
+APPIMAGE_EXTRACT_AND_RUN=1 npm run tauri -- build --bundles appimage
+```
+
+The repository also includes `.github/workflows/build-appimage.yml`, which runs the Rust unit and IPC integration tests on `ubuntu-22.04`, builds and smoke-tests an `x86_64` `.AppImage` (with SHA-256 checksum) as a workflow artifact on every push, and updates a rolling `linux-appimage-latest` pre-release on pushes to `main`.
+
+On Linux, the vault data directory and IPC socket follow XDG paths (`$XDG_DATA_HOME/com.evolvingcyber.svdev`, falling back to `$XDG_RUNTIME_DIR` for the IPC socket if the data path exceeds Unix `SUN_LEN`). If your distribution does not ship `libfuse2`, launch the AppImage with `--appimage-extract-and-run`.
+
+Windows bundle scripts are present, but the secret-manager IPC workflow has not been implemented and validated on Windows yet. A successful package build alone is not proof of full platform validation.
 
 ## Before a public binary release
 

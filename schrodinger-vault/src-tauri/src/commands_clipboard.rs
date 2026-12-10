@@ -1,4 +1,6 @@
 use arboard::Clipboard;
+#[cfg(target_os = "linux")]
+use arboard::SetExtLinux;
 use secrecy::{ExposeSecret, SecretString};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{thread, time::Duration};
@@ -90,7 +92,22 @@ fn set_clipboard_text(text: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        if text.is_empty() {
+            return clear_clipboard();
+        }
+        let secret_text = SecretString::from(text.to_string());
+        let mut clipboard = Clipboard::new().map_err(|e| e.to_string())?;
+        clipboard
+            .set()
+            .exclude_from_history()
+            .text(secret_text.expose_secret())
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let secret_text = SecretString::from(text.to_string());
         let mut clipboard = Clipboard::new().map_err(|e| e.to_string())?;
@@ -98,6 +115,20 @@ fn set_clipboard_text(text: &str) -> Result<(), String> {
             .set_text(secret_text.expose_secret())
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+fn clear_clipboard() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut clipboard = Clipboard::new().map_err(|e| e.to_string())?;
+        clipboard.clear().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        set_clipboard_text("")
     }
 }
 
@@ -128,7 +159,7 @@ pub fn copy_secret_to_clipboard(text: String, clear_after_ms: Option<u64>) -> Re
                 }
                 match read_clipboard_text() {
                     Ok(current) if current == expected_text.as_str() => {
-                        let _ = set_clipboard_text("");
+                        let _ = clear_clipboard();
                     }
                     _ => {}
                 }

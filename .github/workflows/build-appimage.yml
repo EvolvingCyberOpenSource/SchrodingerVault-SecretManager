@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - "**"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -15,7 +18,7 @@ concurrency:
 
 jobs:
   build-appimage:
-    name: Build Linux AppImage (x86_64)
+    name: Test & Build Linux AppImage (x86_64)
     runs-on: ubuntu-22.04
 
     steps:
@@ -56,6 +59,14 @@ jobs:
         with:
           workspaces: "schrodinger-vault/src-tauri -> target"
 
+      - name: Run Rust unit tests on Linux
+        working-directory: schrodinger-vault
+        run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets -- --test-threads=1
+
+      - name: Run isolated IPC integration test on Linux
+        working-directory: schrodinger-vault
+        run: cargo test --manifest-path src-tauri/Cargo.toml isolated_client_retrieval_and_revocation -- --ignored --test-threads=1
+
       - name: Install frontend dependencies
         working-directory: schrodinger-vault
         run: npm ci
@@ -66,7 +77,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: npm run tauri -- build --bundles appimage
 
-      - name: Stage versioned AppImage and SHA-256 checksum
+      - name: Smoke-test and stage versioned AppImage
         run: |
           set -euo pipefail
           APP_VERSION="$(jq -r '.version' schrodinger-vault/src-tauri/tauri.conf.json)"
@@ -83,6 +94,24 @@ jobs:
           TARGET_NAME="SchrodingerVault-${APP_VERSION}-${SHORT_SHA}-x86_64.AppImage"
           cp "${APPIMAGES[0]}" "dist-appimage/${TARGET_NAME}"
           chmod +x "dist-appimage/${TARGET_NAME}"
+
+          # Verify ELF executable and AppImage internal layout/shared libraries
+          file "dist-appimage/${TARGET_NAME}" | grep -q "ELF 64-bit"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+          (
+            cd "${VERIFY_DIR}"
+            APPIMAGE_EXTRACT_AND_RUN=1 "${GITHUB_WORKSPACE}/dist-appimage/${TARGET_NAME}" --appimage-extract >/dev/null
+            test -x squashfs-root/AppRun
+            test -x squashfs-root/usr/bin/schrodinger-vault
+            compgen -G "squashfs-root/*.desktop" >/dev/null
+            LIB_DIRS="squashfs-root/usr/lib:squashfs-root/usr/lib/x86_64-linux-gnu"
+            if LD_LIBRARY_PATH="${LIB_DIRS}:${LD_LIBRARY_PATH:-}" ldd squashfs-root/usr/bin/schrodinger-vault | grep -q "not found"; then
+              echo "Missing shared libraries detected inside AppImage:" >&2
+              LD_LIBRARY_PATH="${LIB_DIRS}:${LD_LIBRARY_PATH:-}" ldd squashfs-root/usr/bin/schrodinger-vault | grep "not found" >&2
+              exit 1
+            fi
+          )
 
           (
             cd dist-appimage
@@ -124,10 +153,18 @@ jobs:
 
           cat <<EOF > release-notes.md
           > **Experimental Linux Preview Build**
-          > This AppImage is automatically built from \`main\` on every push. Linux support and the local IPC workflow are still experimental — test with disposable secrets first.
+          > This AppImage is automatically built on Ubuntu 22.04 (for broad Linux distribution compatibility) from \`main\` on every push. Test with disposable secrets first.
 
           - **Commit:** \`${GITHUB_SHA}\` (\`${SHORT_SHA}\`)
           - **Workflow run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ### Running on Linux
+          \`\`\`sh
+          chmod +x SchrodingerVault-*-x86_64.AppImage
+          ./SchrodingerVault-*-x86_64.AppImage
+          \`\`\`
+
+          If FUSE 2 is not installed on your distribution, run with \`--appimage-extract-and-run\`.
 
           ### SHA-256 Checksum
           \`\`\`

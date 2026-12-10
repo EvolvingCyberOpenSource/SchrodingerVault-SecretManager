@@ -202,8 +202,15 @@ fn write_secret_key_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn keystore_path() -> io::Result<PathBuf> {
     let base = dirs::data_local_dir()
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no local data dir"))?;
-    let dir = base.join("com.evolvingcyber.svdev").join("keystore");
+    let app_dir = base.join("com.evolvingcyber.svdev");
+    let dir = app_dir.join("keystore");
     fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
     Ok(dir.join("mlkem768.sk"))
 }
 

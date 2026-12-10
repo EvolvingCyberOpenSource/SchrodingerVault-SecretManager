@@ -39,6 +39,7 @@ use tauri::{command, AppHandle, Manager, State};
 use zeroize::{Zeroize, Zeroizing};
 
 const SOCKET_FILE: &str = "schrodinger-vault.sock";
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
 const AUTH_CONTEXT: &[u8] = b"SV-CLIENT-AUTH-v1";
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_PENDING_REGISTRATIONS: usize = 64;
@@ -217,12 +218,49 @@ struct SecretResponse<'a> {
     secret: &'a str,
 }
 
+fn resolve_ipc_dir(app_data_dir: PathBuf, runtime_dir: Option<PathBuf>) -> PathBuf {
+    let primary = app_data_dir.join("ipc");
+    if primary
+        .join(SOCKET_FILE)
+        .as_os_str()
+        .as_encoded_bytes()
+        .len()
+        <= MAX_UNIX_SOCKET_PATH_BYTES
+    {
+        return primary;
+    }
+
+    if let Some(runtime_dir) = runtime_dir {
+        let fallback = runtime_dir
+            .join(
+                app_data_dir
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("schrodinger-vault")),
+            )
+            .join("ipc");
+        if fallback
+            .join(SOCKET_FILE)
+            .as_os_str()
+            .as_encoded_bytes()
+            .len()
+            <= MAX_UNIX_SOCKET_PATH_BYTES
+        {
+            return fallback;
+        }
+    }
+
+    primary
+}
+
 pub fn start(app: &AppHandle, db: AppDb) -> Result<(IpcState, IpcServerGuard), String> {
-    let ipc_dir = app
+    let app_data_dir = app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("resolve application data directory: {e}"))?
-        .join("ipc");
+        .map_err(|e| format!("resolve application data directory: {e}"))?;
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let ipc_dir = resolve_ipc_dir(app_data_dir, runtime_dir);
     fs::create_dir_all(&ipc_dir).map_err(|e| format!("create IPC directory: {e}"))?;
     fs::set_permissions(&ipc_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("secure IPC directory: {e}"))?;
@@ -1445,5 +1483,63 @@ mod tests {
         assert_eq!(opened.namespace, "testing");
         assert!(!opened.revoked);
         assert!(open_authorization_with_key(client_id, nonce, ciphertext, tag, &old_key).is_err());
+    }
+
+    #[test]
+    fn resolve_ipc_dir_uses_primary_when_within_sun_len() {
+        let primary = PathBuf::from("/home/user/.local/share/com.evolvingcyber.svdev");
+        let runtime = Some(PathBuf::from("/run/user/1000"));
+        assert_eq!(
+            resolve_ipc_dir(primary.clone(), runtime),
+            primary.join("ipc")
+        );
+    }
+
+    #[test]
+    fn resolve_ipc_dir_falls_back_to_xdg_runtime_dir_when_too_long() {
+        let long_home = PathBuf::from(format!(
+            "/home/{}/.local/share/com.evolvingcyber.svdev",
+            "a".repeat(80)
+        ));
+        let runtime = Some(PathBuf::from("/run/user/1000"));
+        assert_eq!(
+            resolve_ipc_dir(long_home, runtime),
+            PathBuf::from("/run/user/1000/com.evolvingcyber.svdev/ipc")
+        );
+    }
+
+    #[test]
+    fn unix_socket_listener_enforces_owner_only_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-ipc-perm-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let socket_path = dir.join(SOCKET_FILE);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let sock_mode = fs::symlink_metadata(&socket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(sock_mode, 0o600);
+
+        drop(listener);
+        remove_stale_socket(&socket_path).unwrap();
+        assert!(!socket_path.exists());
+
+        // Refuses to delete a regular file posing as the socket.
+        fs::write(&socket_path, b"not-a-socket").unwrap();
+        assert!(remove_stale_socket(&socket_path).is_err());
+
+        fs::remove_file(&socket_path).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 }
