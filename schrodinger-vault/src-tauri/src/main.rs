@@ -3,7 +3,6 @@
 
 // import rust files and folders
 mod commands;
-#[cfg(unix)]
 mod ipc;
 mod state;
 mod vault_core;

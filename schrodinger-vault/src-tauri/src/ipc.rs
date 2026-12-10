@@ -4,7 +4,10 @@
 //! client first requests a fresh challenge, then signs the canonical message
 //! produced by `authentication_message` with its ML-DSA-65 private key.
 
-#![cfg(unix)]
+// The Unix-domain-socket server is Unix-only. Validation, the security gate,
+// session invalidation, and authorization re-encryption are shared by the
+// vault commands on every platform (including Windows).
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use crate::commands;
 use crate::state::AppDb;
@@ -27,8 +30,11 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,9 +53,11 @@ const SESSION_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 64;
 
+#[cfg(unix)]
 #[derive(Default)]
 struct Connections(Mutex<HashMap<u64, UnixStream>>);
 
+#[cfg(unix)]
 impl Connections {
     fn register(&self, stream: &UnixStream) -> io::Result<u64> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -73,9 +81,12 @@ impl Connections {
     }
 }
 
+#[cfg(unix)]
 static CONNECTIONS: OnceLock<Connections> = OnceLock::new();
 
+#[cfg(unix)]
 struct ConnectionGuard(u64);
+#[cfg(unix)]
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         if let Some(connections) = CONNECTIONS.get() {
@@ -252,6 +263,7 @@ fn resolve_ipc_dir(app_data_dir: PathBuf, runtime_dir: Option<PathBuf>) -> PathB
     primary
 }
 
+#[cfg(unix)]
 pub fn start(app: &AppHandle, db: AppDb) -> Result<(IpcState, IpcServerGuard), String> {
     let app_data_dir = app
         .path()
@@ -328,6 +340,7 @@ pub fn start(app: &AppHandle, db: AppDb) -> Result<(IpcState, IpcServerGuard), S
     ))
 }
 
+#[cfg(unix)]
 fn remove_stale_socket(path: &PathBuf) -> Result<(), String> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -342,6 +355,7 @@ fn remove_stale_socket(path: &PathBuf) -> Result<(), String> {
 
 pub fn invalidate_sessions() {
     SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
+    #[cfg(unix)]
     if let Some(connections) = CONNECTIONS.get() {
         connections.shutdown_all();
     }
@@ -389,6 +403,7 @@ fn validate_application_name(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+#[cfg(unix)]
 fn handle_connection(mut stream: UnixStream, db: AppDb, state: IpcState) -> io::Result<()> {
     // Darwin can inherit O_NONBLOCK from the listener. Each worker uses
     // blocking, timeout-bounded I/O, unlike the nonblocking accept loop.
@@ -828,12 +843,14 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+#[cfg(unix)]
 fn write_json(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *stream, value)?;
     stream.write_all(b"\n")?;
     stream.flush()
 }
 
+#[cfg(unix)]
 fn write_secret(stream: &mut UnixStream, secret: &SecretString) -> io::Result<()> {
     let response = SecretResponse {
         status: "ok",
@@ -992,7 +1009,7 @@ fn revoke_client(db: &AppDb, client_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Cursor;
